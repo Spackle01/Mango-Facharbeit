@@ -681,7 +681,53 @@ function alsMarkdown(buffer) {
 
 // Zwei Blöcke: `word` (bestehende Word-Datei ändern, oder neu:true) und `erstellen` (neue Datei
 // als Word, PDF, PowerPoint oder Excel aus Markdown).
-const BLOCK_RE = /```[ \t]*(word|erstellen)[^\n]*\n([\s\S]*?)(?:\n```|$)/gi;
+const BLOCK_RE = /```[ \t]*(word|erstellen)([^\n]*)(?:\n([\s\S]*?))??(?:\n[ \t]*```|$)/gi;
+
+// Rohe Zeilenumbrüche und Tabulatoren in JSON-Zeichenketten maskieren. Modelle schreiben lange Texte oft mit echten
+// Zeilenumbrüchen statt \n in die Zeichenkette; das ist kein gültiges JSON, der Inhalt aber eindeutig.
+function jsonRepariert(s) {
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  for (const c of String(s)) {
+    if (!inStr) { if (c === '"') inStr = true; out += c; continue; }
+    if (esc) { out += c; esc = false; continue; }
+    if (c === '\\') { out += c; esc = true; continue; }
+    if (c === '"') { out += c; inStr = false; continue; }
+    if (c === '\n') { out += '\\n'; continue; }
+    if (c === '\r') continue;
+    if (c === '\t') { out += '\\t'; continue; }
+    out += c;
+  }
+  return out;
+}
+
+// Letzter Ausweg für `erstellen`: Datei und Text herausholen, auch wenn der Text nicht maskierte Anführungszeichen enthält.
+// Der Text reicht vom Anfang der Zeichenkette bis zum letzten Anführungszeichen vor der schließenden Klammer.
+function jsonGerettet(s) {
+  const raw = String(s).trim();
+  const d = /"datei"\s*:\s*"([^"\n]+)"/.exec(raw);
+  const k = /"(text|inhalt)"\s*:\s*"/.exec(raw);
+  if (!d || !k) return null;
+  const start = k.index + k[0].length;
+  const ende = raw.search(/"\s*(,\s*"(?:ersetzen|aus|datei|neu)"\s*:[^}]*)?\}\s*\]?\s*$/);
+  if (ende < start) return null;
+  const text = raw.slice(start, ende)
+    .replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  return [{ datei: d[1], text, ersetzen: /"ersetzen"\s*:\s*true/.test(raw) }];
+}
+
+// Eigenschaften aus der Kopfzeile des Blocks: ```erstellen datei="abgabe/Bericht.docx" ersetzen aus="abgabe/x.docx"
+function kopfzeile(info) {
+  const out = {};
+  for (const m of String(info || '').matchAll(/([a-zäöü]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”|(\S+))/gi)) {
+    out[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? m[5] ?? '';
+  }
+  if (/(^|\s)ersetzen(\s|$)/i.test(String(info || '')) && out.ersetzen === undefined) out.ersetzen = 'true';
+  return out;
+}
+
+const bereinigePfad = (s) => String(s || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
 
 function parseBlock(text) {
   const raw = String(text || '');
@@ -689,18 +735,25 @@ function parseBlock(text) {
   let invalid = false;
   for (const m of raw.matchAll(BLOCK_RE)) {
     const erstellen = m[1].toLowerCase() === 'erstellen';
-    try {
-      const j = JSON.parse(m[2].trim().replace(/,\s*([}\]])/g, '$1'));
-      for (const e of Array.isArray(j) ? j : [j]) {
-        if (!e || typeof e !== 'object') continue;
-        const datei = String(e.datei || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
-        if (!datei) continue;
-        const neu = erstellen || e.neu === true;
-        const ops = Array.isArray(e.aenderungen) ? e.aenderungen : Array.isArray(e.änderungen) ? e.änderungen : [];
-        dateien.push({ datei, neu, ersetzen: e.ersetzen === true, aus: neu && e.aus ? String(e.aus).trim().replace(/\\/g, '/').replace(/^\.\//, '') : '', text: neu ? String(e.text || e.inhalt || '') : '', ops: ops.slice(0, 200) });
-      }
-    } catch {
-      invalid = true;
+    const kopf = kopfzeile(m[2]);
+    const koerper = m[3] || '';
+    let liste = null;
+    const versuche = [(s) => JSON.parse(s.trim().replace(/,\s*([}\]])/g, '$1')), (s) => JSON.parse(jsonRepariert(s).trim().replace(/,\s*([}\]])/g, '$1'))];
+    if (/^\s*[\[{]/.test(koerper)) {
+      for (const v of versuche) { try { liste = v(koerper); break; } catch { /* nächster Versuch */ } }
+      if (liste === null && erstellen) liste = jsonGerettet(koerper);
+    } else if (erstellen && kopf.datei) {
+      // Einfaches Format: Die Datei steht in der Kopfzeile, der Inhalt (Markdown) im Block, ohne JSON.
+      liste = [{ datei: kopf.datei, text: koerper.replace(/\s+$/, ''), ersetzen: /^(true|ja|1)$/i.test(kopf.ersetzen || ''), aus: kopf.aus || '' }];
+    }
+    if (liste === null) { invalid = true; continue; }
+    for (const e of Array.isArray(liste) ? liste : [liste]) {
+      if (!e || typeof e !== 'object') continue;
+      const datei = bereinigePfad(e.datei || kopf.datei);
+      if (!datei) continue;
+      const neu = erstellen || e.neu === true;
+      const ops = Array.isArray(e.aenderungen) ? e.aenderungen : Array.isArray(e.änderungen) ? e.änderungen : [];
+      dateien.push({ datei, neu, ersetzen: e.ersetzen === true, aus: neu && e.aus ? bereinigePfad(e.aus) : '', text: neu ? String(e.text || e.inhalt || '') : '', ops: ops.slice(0, 200) });
     }
   }
   return { text: raw.replace(BLOCK_RE, '').replace(/\n{3,}/g, '\n\n').trim(), dateien: dateien.slice(0, 20), invalid };

@@ -350,6 +350,37 @@ test('Nur DeepSeek: Bei ausgeschaltetem Scan wird das Scan-Werkzeug weder verlan
   }
 });
 
+test('Nur DeepSeek: Datei aus dem Chat: Versucht die KI die Datei selbst zu schreiben und meldet sie ohne Block, kommt ein zweiter Versuch', async () => {
+  const fake = await require('./fixtures/fake-deepseek').start({ skript: (req) => {
+    const letzte = req.messages[req.messages.length - 1];
+    if (letzte.role === 'user' && /Die Datei wurde nicht erstellt/.test(letzte.content)) return { text: 'Erstellt.\n\n```erstellen datei="abgabe/Zeitplan.pdf"\n# Zeitplan\n\n- Montag: Fragebogen\n```' };
+    if (letzte.role === 'user') return { tools: [{ name: 'Write', args: { file_path: 'abgabe/Zeitplan.pdf', content: '# Zeitplan' } }] };
+    return { text: 'Ich habe die PDF für dich erstellt.' };
+  } });
+  try {
+    const srv = await starte('deepseek-datei', [], { MANGO_NUR_API: '1', MANGO_DEEPSEEK_URL: fake.url });
+    await fertig(srv.call);
+    await srv.call('POST', '/api/providers/deepseek/schluessel', { schluessel: fake.key });
+    fs.mkdirSync(path.join(srv.home, 'Dokumente'), { recursive: true });
+    const ws = path.join(srv.home, 'Dokumente', 'DS Datei');
+    await srv.call('POST', '/api/setup', { workspace: ws, angaben: { name: 'Alex Beispiel', titel: 'Test' } });
+    const chat = await srv.call('POST', '/api/chats');
+    const m = (await srv.send(chat.id, 'Mach mir bitte eine PDF mit dem Zeitplan.')).message;
+    assert.strictEqual(m.status, 'fertig');
+    assert.strictEqual(m.text, 'Erstellt.', 'die Antwort des zweiten Versuchs ersetzt die falsche Behauptung');
+    assert.deepStrictEqual(m.word.map((r) => [r.datei, r.ok]), [['abgabe/Zeitplan.pdf', 1]]);
+    assert.strictEqual(fs.readFileSync(path.join(ws, 'abgabe', 'Zeitplan.pdf')).subarray(0, 5).toString(), '%PDF-');
+    assert.strictEqual(m.dateiHinweis, undefined);
+    // Der Fehler des Schreibwerkzeugs zeigt der KI, wie es geht
+    const werkzeugAntwort = fake.calls[1].messages.find((x) => x.role === 'tool').content;
+    assert.match(werkzeugAntwort, /```erstellen datei="abgabe\/Name\.pdf"/);
+    assert.ok(fake.calls.some((c) => /<datei-erstellen>/.test(c.messages[1].content)), 'Hinweis bei der Nachricht');
+    await srv.stop();
+  } finally {
+    fake.close();
+  }
+});
+
 test('Nur DeepSeek (Mac): Anbieterliste, Schlüssel verbinden, Antwort mit Werkzeugen, Schlüssel bleibt geheim', async () => {
   const fake = await require('./fixtures/fake-deepseek').start({ skript: (req) => {
     const letzte = req.messages[req.messages.length - 1];

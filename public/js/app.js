@@ -904,6 +904,7 @@ function renderAssistantMessage(m, isLast) {
   if (m.importErgebnis) el.append(importResultEl(m.importErgebnis, isLast && m.status !== 'fehler'));
   else if (m.einsortiert && m.einsortiert.length) el.append(h('div', { class: 'import-card compact' }, einsortiertEl(m.einsortiert)));
   if (m.word && m.word.length) el.append(wordEl(m, isLast));
+  if (m.dateiHinweis && !running) el.append(h('div', { class: 'stil-note warn', role: 'status' }, iconEl('alert', 14), h('span', {}, m.dateiHinweis)));
   if (m.stil && !running) el.append(stilEl(m.stil));
   if (m.aufgeraeumt && m.aufgeraeumt.length) el.append(aufgeraeumtEl(m, isLast));
   // Einsortierte und in Word eingetragene Dateien stehen schon oben; hier nur die übrigen Änderungen.

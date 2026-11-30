@@ -410,6 +410,56 @@ test('Word: Block in der Antwort wird gelesen und entfernt', () => {
   assert.deepStrictEqual(word.imageSize(PNG), { ext: 'png', w: 1, h: 1 });
 });
 
+test('Dateien aus dem Chat: einfaches Blockformat, JSON mit Zeilenumbrüchen oder Anführungszeichen wird gerettet, Kaputtes erkannt', () => {
+  const w = require('../server/word');
+  const lies = (s) => w.parseBlock(s);
+  // Einfaches Format: Datei in der Kopfzeile, Markdown im Block, nichts maskieren
+  let r = lies('Fertig.\n\n```erstellen datei="abgabe/Bericht.pdf"\n# Titel\n\nEr sagte "hallo" und ging.\n- Punkt\n```\n');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.neu, d.ersetzen, d.aus, d.text]), [['abgabe/Bericht.pdf', true, false, '', '# Titel\n\nEr sagte "hallo" und ging.\n- Punkt']]);
+  assert.strictEqual(r.text, 'Fertig.');
+  assert.strictEqual(r.invalid, false);
+  // Kopfzeile: ohne Anführungszeichen, ersetzen, Quelle (Block ohne Inhalt)
+  r = lies('```erstellen datei=abgabe/F.pdf aus="abgabe/F.docx" ersetzen\n```\nNachher');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.ersetzen, d.aus, d.text]), [['abgabe/F.pdf', true, 'abgabe/F.docx', '']]);
+  assert.strictEqual(r.text, 'Nachher');
+  // Mehrere Blöcke, eingerückter Abschluss, abgeschnittener letzter Block (der bis dahin gelesene Inhalt zählt)
+  r = lies('```erstellen datei="abgabe/a.pdf"\n# A\n  ```\n```erstellen datei="abgabe/b.docx"\n# B\n\nabgeschnitt');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.text]), [['abgabe/a.pdf', '# A'], ['abgabe/b.docx', '# B\n\nabgeschnitt']]);
+  // JSON wie bisher
+  r = lies('```erstellen\n[{"datei":"abgabe/a.docx","text":"# A\\nB"},]\n```');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.text]), [['abgabe/a.docx', '# A\nB']]);
+  // JSON mit echten Zeilenumbrüchen in der Zeichenkette (kein gültiges JSON) wird repariert
+  r = lies('```erstellen\n[{"datei":"abgabe/a.docx","text":"# A\n\nB mit \\"x\\"\n\nC"}]\n```');
+  assert.deepStrictEqual(r.dateien.map((d) => d.text), ['# A\n\nB mit "x"\n\nC']);
+  // JSON mit nicht maskierten Anführungszeichen im Text wird gerettet
+  r = lies('```erstellen\n{"datei":"abgabe/a.docx","text":"# A\n\nEr sagte "hallo" und ging.","ersetzen":true}\n```');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.ersetzen, d.text]), [['abgabe/a.docx', true, '# A\n\nEr sagte "hallo" und ging.']]);
+  // Nicht zu retten: invalid, damit die App einen zweiten Versuch anfordert
+  r = lies('```erstellen\n{"datei":"abgabe/a.pdf","text":}\n```');
+  assert.strictEqual(r.invalid, true);
+  assert.strictEqual(r.dateien.length, 0);
+  // word-Blöcke bleiben unverändert
+  r = lies('```word\n{"datei":"abgabe/L.docx","aenderungen":[{"ersetzen":3,"text":"x"}]}\n```');
+  assert.deepStrictEqual(r.dateien.map((d) => [d.datei, d.neu, d.ops.length]), [['abgabe/L.docx', false, 1]]);
+  assert.strictEqual(lies('Kein Block hier.').dateien.length, 0);
+});
+
+test('Dateien aus dem Chat: Dateiwunsch erkennen, Verweigerung erkennen, Hinweis und Aufforderung', () => {
+  const e = require('../server/erstellen');
+  for (const ja of ['Mach mir bitte eine PDF aus der Gliederung', 'Gib mir das als Word', 'Erstelle ein Word-Dokument mit dem Zeitplan', 'Ich brauche eine Präsentation für die Verteidigung', 'kannst du das in eine Excel-Tabelle umwandeln', 'speicher das als pdf']) assert.ok(e.dateiWunsch(ja), ja);
+  for (const nein of ['Was ist ein Exposé?', 'Wie lang soll die Einleitung sein?', 'Ich habe heute gelesen', 'Hallo']) assert.ok(!e.dateiWunsch(nein), nein);
+  for (const ja of ['Ich kann leider keine Dateien erstellen. Kopiere den Text einfach in Word.', 'Leider kann ich keine PDF-Datei erzeugen.', 'Ich kann das nicht als Datei speichern.', 'Füge den Text in ein Word-Dokument ein.']) assert.ok(e.verweigertDatei(ja), ja);
+  for (const nein of ['Ich habe die Datei erstellt.', 'Die PDF liegt in abgabe/.', 'Dafür brauche ich noch das Thema.']) assert.ok(!e.verweigertDatei(nein), nein);
+  for (const ja of ['Ich habe das Word-Dokument für dich erstellt.', 'Die Datei liegt in abgabe/Plan.docx.', 'Hier ist deine PDF.']) assert.ok(e.behauptetDatei(ja), ja);
+  for (const nein of ['Was soll in der Präsentation stehen?', 'Welches Thema hat dein Exposé?']) assert.ok(!e.behauptetDatei(nein), nein);
+  assert.match(e.hinweisText(), /^<datei-erstellen>Die Person will eine Datei[\s\S]*```erstellen datei="abgabe\/Bericht\.pdf"[\s\S]*<\/datei-erstellen>$/);
+  assert.match(e.nachholenPrompt({ grund: 'x.pdf: Kein Text' }), /^Die Datei wurde nicht erstellt\. Grund: x\.pdf: Kein Text Mango kann Word-, PDF-, PowerPoint- und Excel-Dateien erstellen/);
+  assert.match(e.fehlerHinweis('Grund'), /^Die Datei konnte nicht erstellt werden: Grund\. Schreib „versuch es noch einmal“/);
+  // Prompt: Hinweis nur bei Dateiwunsch
+  assert.ok(!/<datei-erstellen>/.test(ctx.buildPrompt({ context: '', text: 'Hallo' })));
+  assert.match(ctx.buildPrompt({ context: '', text: 'Mach eine PDF', dateiWunsch: true }), /<datei-erstellen>/);
+});
+
 test('Abgabe-Dateien: angelegt, vorausgefüllt, ältere Arbeitsräume übernommen', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mango-abgabe-'));
   try {
@@ -1093,12 +1143,32 @@ test('Abgabe: PDF, PowerPoint und Excel anlegen, ersetzen mit Sicherung, Pfade b
       { datei: '00_vorgaben/x.pdf', neu: true, text: '# x', ops: [] },
       { datei: 'abgabe/Quelle.pdf', neu: true, aus: 'abgabe/gibtsnicht.docx', text: '', ops: [] },
     ]);
-    assert.deepStrictEqual(r.map((x) => x.ok), [1, 1, 1, 1, 0, 1, 0, 0, 0]);
-    assert.match(r[4].hinweis, /gibt es schon/);
+    // Schon vorhandene Dateien werden nie überschrieben, außer es ist verlangt (und es ist keine Word-Datei): Die neue bekommt einen freien Namen.
+    assert.deepStrictEqual(r.map((x) => x.ok), [1, 1, 1, 1, 1, 1, 1, 1, 0]);
+    assert.strictEqual(r[4].datei, 'abgabe/Folien_v2.pptx', 'bestehender Name: neue Datei als _v2');
+    assert.strictEqual(r[4].umbenannt, true);
     assert.ok(r[5].version, 'alte Fassung gesichert');
-    assert.match(r[6].hinweis, /gibt es schon/, 'Word-Abgabe wird nie ersetzt');
-    assert.match(r[7].hinweis, /nur in abgabe\//);
+    assert.strictEqual(r[5].datei, 'abgabe/Folien.pptx', 'ersetzen: gleicher Name');
+    assert.match(r[6].datei, /_v2\.docx$/, 'Word-Abgabe wird nie ersetzt, es entsteht eine Kopie');
+    assert.ok(fs.existsSync(path.join(p.workspace, ...r[6].datei.split('/'))));
+    assert.strictEqual(r[7].datei, 'abgabe/x.pdf', 'Originale (00_vorgaben) bleiben unberührt, die Datei kommt nach abgabe/');
+    assert.ok(!fs.existsSync(path.join(p.workspace, '00_vorgaben', 'x.pdf')));
     assert.match(r[8].hinweis, /Quelle|nicht gefunden/);
+    // Großzügig bei Ort und Namen: nur Dateiname, fremder Ordner, alte Endung, Sonderzeichen
+    const lose = await abgabeMod.anwenden(p, [
+      { datei: 'Bericht.pdf', neu: true, text: '# B', ops: [] },
+      { datei: 'Desktop/Praesentation.ppt', neu: true, text: '# T\n\n---\n## F\n- a', ops: [] },
+      { datei: './Abgabe\\Kurz.doc', neu: true, text: '# K', ops: [] },
+      { datei: 'abgabe/Mit:Doppelpunkt?.docx', neu: true, text: '# D', ops: [] },
+      { datei: '03_methode/Notiz.md', neu: true, text: '# Notiz\r\nText', ops: [] },
+      { datei: 'abgabe/../escape.pdf', neu: true, text: '# E', ops: [] },
+      { datei: 'abgabe/ohne-endung', neu: true, text: '# E', ops: [] },
+    ]);
+    assert.deepStrictEqual(lose.map((x) => x.ok), [1, 1, 1, 1, 1, 0, 0]);
+    assert.deepStrictEqual(lose.slice(0, 5).map((x) => x.datei), ['abgabe/Bericht.pdf', 'abgabe/Praesentation.pptx', 'abgabe/Kurz.docx', 'abgabe/Mit_Doppelpunkt_.docx', '03_methode/Notiz.md']);
+    assert.strictEqual(fs.readFileSync(path.join(p.workspace, '03_methode', 'Notiz.md'), 'utf8'), '# Notiz\nText');
+    assert.match(lose[5].hinweis, /nur in abgabe\//);
+    assert.ok(!fs.existsSync(path.join(p.workspace, 'escape.pdf')));
     assert.strictEqual(fs.readFileSync(path.join(p.workspace, 'abgabe', 'Info_Lerntagebuch.pdf')).subarray(0, 5).toString(), '%PDF-');
     assert.strictEqual(fs.existsSync(path.join(p.workspace, 'abgabe', 'Daten.xlsx')), true);
   } finally {
@@ -1348,7 +1418,7 @@ test('Werkzeuge: lesen, schreiben, bearbeiten, suchen, Skills; Originale und Off
     assert.match(await run('Write', { file_path: '04_forschung_und_eigenanteil/notiz.md', content: 'A\nB' }), /Geschrieben/);
     assert.strictEqual(fs.readFileSync(path.join(dir, '04_forschung_und_eigenanteil', 'notiz.md'), 'utf8'), 'A\nB');
     assert.match(await run('Write', { file_path: '00_vorgaben/neu.md', content: 'x' }), /Originale/);
-    assert.match(await run('Write', { file_path: 'abgabe/x.docx', content: 'x' }), /Blöcke `word`/);
+    assert.match(await run('Write', { file_path: 'abgabe/x.docx', content: 'x' }), /```erstellen datei="abgabe\/Name\.pdf"[\s\S]*Block `word`/);
     assert.match(await run('Write', { file_path: '.facharbeit/x.md', content: 'x' }), /Interne Dateien/);
     assert.match(await run('Edit', { file_path: '02_expose_und_zeitplan/expose.md', old_string: 'Zeile', new_string: 'Satz' }), /kommt 3-mal vor/);
     assert.match(await run('Edit', { file_path: '02_expose_und_zeitplan/expose.md', old_string: 'Zeile zwei', new_string: 'Satz zwei' }), /Bearbeitet/);

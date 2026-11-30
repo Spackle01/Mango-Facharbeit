@@ -16,7 +16,23 @@ const ORDNER = 'abgabe';
 // Word-Dateien, die der Assistent über die App bearbeiten darf (keine Originale).
 const BEARBEITBAR = /^(abgabe|0[1-8]_[^/]+)\/.+\.docx$/i;
 // Dateien, die die App aus Markdown erzeugt (Block ```erstellen).
-const ERSTELLBAR = /^(abgabe|0[1-8]_[^/]+)\/.+\.(docx|pdf|pptx|xlsx)$/i;
+const ERSTELLBAR = /^(abgabe|0[1-8]_[^/]+)\/.+\.(docx|pdf|pptx|xlsx|md|txt)$/i;
+
+// Ziel einer neuen Datei großzügig deuten: Modelle nennen oft nur den Dateinamen, einen anderen Ordner oder eine alte Endung.
+// Was nicht in abgabe/ oder 01_ bis 08_ liegt, kommt nach abgabe/; .doc, .ppt und .xls werden zu .docx, .pptx und .xlsx.
+const ENDUNG_ERSATZ = { doc: 'docx', odt: 'docx', rtf: 'docx', ppt: 'pptx', odp: 'pptx', xls: 'xlsx', ods: 'xlsx' };
+function neuesZiel(datei) {
+  const teile = String(datei || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').split('/').filter((x) => x && x !== '.');
+  if (teile.includes('..')) return String(datei || '');
+  let name = (teile.pop() || '').replace(/[<>:"|?*\u0000-\u001f]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  name = name.replace(/\.([A-Za-z]+)$/, (m, e) => `.${ENDUNG_ERSATZ[e.toLowerCase()] || e.toLowerCase()}`);
+  const erster = teile[0] || '';
+  let ordner;
+  if (/^abgabe$/i.test(erster)) ordner = ['abgabe', ...teile.slice(1)];
+  else if (/^0[1-8]_/.test(erster)) ordner = teile;
+  else ordner = ['abgabe'];
+  return [...ordner, name].join('/');
+}
 const MAX_BILD = 20 * 1024 * 1024;
 
 // „Max Mustermann“ → „Mustermann_Max“ (Dateiname wie von der Schule empfohlen)
@@ -192,6 +208,7 @@ async function anwenden(project, dateien) {
   const results = [];
   for (const eintrag of dateien) {
     let e = eintrag;
+    if (e.neu) e = { ...e, datei: neuesZiel(e.datei) };
     const r = { datei: e.datei, aktion: e.neu ? 'neu' : 'bearbeitet', ok: 0, gesamt: e.neu ? 1 : e.ops.length, fehler: [] };
     try {
       if (e.datei.split('/').includes('..') || !(e.neu ? ERSTELLBAR : BEARBEITBAR).test(e.datei)) {
@@ -199,15 +216,25 @@ async function anwenden(project, dateien) {
           ? 'Neue Dateien (Word, PDF, PowerPoint, Excel) entstehen nur in abgabe/ oder 01_ bis 08_.'
           : 'Bearbeitet werden nur Word-Dateien in abgabe/ oder 01_ bis 08_. Originale (00_vorgaben/, uebernommen/, anhaenge/) bleiben unverändert – bei Bedarf erst einsortieren.');
       }
-      const abs = resolveInside(workspace, e.datei);
+      let abs = resolveInside(workspace, e.datei);
       if (!abs) throw new Error('Ungültiger Pfad');
       if (e.neu) {
         const ext = path.extname(abs).toLowerCase();
-        const vorhanden = await exists(abs);
+        let vorhanden = await exists(abs);
+        // Eine vorhandene Datei wird nur ersetzt, wenn es verlangt ist (nie eine Word-Datei, die Person bearbeitet sie vielleicht);
+        // sonst bekommt die neue Datei einen freien Namen (_v2, _v3 …), statt zu scheitern.
         if (vorhanden && (!e.ersetzen || ext === '.docx')) {
-          throw new Error(ext === '.docx'
-            ? 'Die Datei gibt es schon – Änderungen bitte mit Absatznummern angeben'
-            : 'Die Datei gibt es schon – nimm einen neuen Namen oder setze "ersetzen": true');
+          const basis = e.datei.slice(0, e.datei.length - ext.length);
+          let n = 2;
+          while (vorhanden && n < 100) {
+            e = { ...e, datei: `${basis}_v${n}${ext}` };
+            abs = resolveInside(workspace, e.datei);
+            vorhanden = !!abs && await exists(abs);
+            n += 1;
+          }
+          if (vorhanden || !abs) throw new Error('Es gibt schon zu viele Fassungen dieser Datei');
+          r.datei = e.datei;
+          r.umbenannt = true;
         }
         let quelltext = e.text;
         if (e.aus) {
@@ -230,6 +257,7 @@ async function anwenden(project, dateien) {
         if (ext === '.docx') buf = markdownToDocx(e.text, { title: titel, author: autor });
         else if (ext === '.pdf') buf = markdownToPdf(e.text, { title: titel, author: autor });
         else if (ext === '.xlsx') buf = markdownToXlsx(e.text, { title: titel, author: autor });
+        else if (ext === '.md' || ext === '.txt') buf = Buffer.from(e.text.replace(/\r?\n/g, '\n'), 'utf8');
         else buf = await markdownToPptx(e.text, { title: titel, author: autor, bildLaden: (rel) => bildLaden(workspace, rel) });
         await schreiben(abs, buf);
         if (alt) { r.aktion = 'bearbeitet'; r.version = await ws.saveVersion(workspace, e.datei, alt).catch(() => undefined); }
