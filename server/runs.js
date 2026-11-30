@@ -10,6 +10,7 @@ const word = require('./word');
 const abgabe = require('./abgabe');
 const stil = require('./stil');
 const schreibskills = require('./schreibskills');
+const erstellen = require('./erstellen');
 const ordnung = require('./ordnung');
 const extract = require('./extract');
 const { kindOf } = require('./extract');
@@ -131,6 +132,12 @@ function merkeWord(msg, dateien, changes) {
   }
   msg.wordOffen = offen.filter(Boolean);
   if (!msg.wordOffen.length) delete msg.wordOffen;
+}
+
+// Die App legt Dateien unter Umständen an einem anderen Ort ab als genannt (Ordner ergänzt, Name mit _v2): Die Einträge übernehmen den
+// tatsächlichen Pfad aus dem Ergebnis, damit die Prüfung der Texte die richtige Datei findet.
+function dateinamenAbgleichen(dateien, ergebnisse) {
+  dateien.forEach((d, i) => { if (ergebnisse[i] && ergebnisse[i].datei && ergebnisse[i].datei !== d.datei) d.datei = ergebnisse[i].datei; });
 }
 
 class RunManager {
@@ -296,7 +303,7 @@ class RunManager {
       if (!rulesText && regelnName !== 'regeln.md') { rulesFile = path.join(ws.internalDir(project.workspace), 'regeln.md'); rulesText = await fsp.readFile(rulesFile, 'utf8').catch(() => ''); }
       const skillsImKontext = rulesText.includes(schreibskills.BLOCK_TITEL);
       const buildPrompt = (unchanged) => ctx.buildPrompt({
-        context: context.text, contextUnchanged: unchanged, attachments: atts, history, schreibaufgabe, skillsImKontext, anbieter: providerId, scanAn,
+        context: context.text, contextUnchanged: unchanged, attachments: atts, history, schreibaufgabe, skillsImKontext, anbieter: providerId, scanAn, dateiWunsch: !inv && erstellen.dateiWunsch(cleanText),
         text: inv ? `${cleanText}\n\n${importer.importPrompt(inv, { bisher: project.data.uebernahme })}` : cleanText || 'Bitte sieh dir die angehängten Dateien an.',
       });
       let prompt = buildPrompt(!!sessionId && sess.contextHash === context.hash);
@@ -412,12 +419,58 @@ class RunManager {
       if (sp.invalid) msg.activity.push({ kind: 'info', label: 'Einsortier-Plan war nicht lesbar und wurde ignoriert' });
 
       // Word-Dateien: Der Assistent nennt die Änderungen, die App trägt sie formatgetreu ein.
-      const wp = word.parseBlock(sp.text);
+      let wp = word.parseBlock(sp.text);
       if (wp.dateien.length && !res.canceled) {
         msg.word = await abgabe.anwenden(project, wp.dateien);
+        dateinamenAbgleichen(wp.dateien, msg.word);
         merkeWord(msg, wp.dateien, changes);
       }
       if (wp.invalid) msg.activity.push({ kind: 'info', label: 'Word-Änderungen waren nicht lesbar und wurden ignoriert' });
+
+      // Dateien aus dem Chat (Word, PDF, PowerPoint, Excel): Ist die Datei nicht entstanden (Block nicht lesbar, Fehler beim Erzeugen
+      // oder die KI behauptet, es nicht zu können), bekommt die KI einen zweiten Versuch. Scheitert auch der, steht es unter der Antwort.
+      if (!inv && !res.canceled && !res.error && !run.stopRequested) {
+        const dateiGrund = (blockText, wpAlt, ergebnisse) => {
+          const kaputt = (ergebnisse || []).filter((r) => r.aktion === 'neu' && !r.ok && !r.gesperrt);
+          if (kaputt.length) return kaputt.map((r) => `${r.datei}: ${r.hinweis || 'Fehler beim Erzeugen'}`).join('; ');
+          if (wpAlt.invalid && /```\s*erstellen/i.test(blockText)) return 'Der Block war nicht lesbar. Schreib die Datei in der Kopfzeile (datei="…") und den Inhalt als Markdown in den Block.';
+          if (erstellen.dateiWunsch(cleanText) && !wpAlt.dateien.some((d) => d.neu) && (erstellen.verweigertDatei(blockText) || erstellen.behauptetDatei(blockText))) return 'Es kam kein Block mit der Datei.';
+          return '';
+        };
+        const grund = dateiGrund(sp.text, wp, msg.word);
+        if (grund) {
+          const info = { kind: 'info', label: 'Datei wird noch einmal erstellt' };
+          msg.activity.push(info);
+          broadcast({ type: 'activity', item: info });
+          const alterText = msg.text;
+          Object.assign(msg, { text: '' });
+          broadcast({ type: 'snapshot', message: msg });
+          sessionId = res.sessionId || sessionId;
+          resume = true;
+          const res2 = await launch(erstellen.nachholenPrompt({ grund: grund.startsWith('Es kam kein Block') ? '' : grund })).catch((err) => ({ error: err.message }));
+          const neuerText = res2.text || msg.text;
+          if (res2.error || res2.canceled || !neuerText.trim()) {
+            Object.assign(msg, { text: alterText });
+            broadcast({ type: 'snapshot', message: msg });
+            msg.activity.push({ kind: 'info', label: 'Zweiter Versuch für die Datei nicht abgeschlossen' });
+            msg.dateiHinweis = erstellen.fehlerHinweis(grund.startsWith('Es kam kein Block') ? '' : grund);
+          } else {
+            if (res2.sessionId) res.sessionId = res2.sessionId;
+            const wp2 = word.parseBlock(sortieren.parsePlan(neuerText).text);
+            let ergebnisse2 = [];
+            if (wp2.dateien.length) {
+              ergebnisse2 = await abgabe.anwenden(project, wp2.dateien);
+              dateinamenAbgleichen(wp2.dateien, ergebnisse2);
+              // Gescheiterte Einträge des ersten Versuchs verschwinden, die Ergebnisse des zweiten kommen dazu.
+              msg.word = [...(msg.word || []).filter((r) => r.ok || r.aktion !== 'neu'), ...ergebnisse2];
+              merkeWord(msg, wp2.dateien, changes);
+            }
+            wp = { text: wp2.text, invalid: wp2.invalid, dateien: [...wp.dateien, ...wp2.dateien] };
+            const grund2 = dateiGrund(neuerText, wp2, ergebnisse2) || (!wp2.dateien.some((d) => d.neu) ? 'Es kam wieder kein Block mit der Datei.' : '');
+            if (grund2) msg.dateiHinweis = erstellen.fehlerHinweis(grund2.startsWith('Es kam') ? '' : grund2);
+          }
+        }
+      }
 
       // Schreib-Skills (human-voice bzw. humanize-rewrite, ai-tell-audit) sind bei jedem Text Pflicht. Was der Assistent in Dateien
       // geschrieben hat, lässt Mango durch den Scan von ai-tell-audit laufen; auffällige Stellen überarbeitet er einmal selbst

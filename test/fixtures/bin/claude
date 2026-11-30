@@ -74,6 +74,34 @@ process.stdin.on('end', () => {
     out({ type: 'result', subtype: 'success', is_error: false, result: t, session_id: sid });
     return;
   }
+  // Dateien aus dem Chat: einfaches Blockformat, kaputter Block, Verweigerung und zweiter Versuch (Marker-Datei: was beim zweiten Versuch kommt).
+  const dateiMarker = `${process.env.FAKE_LOG}.datei`;
+  const textAntwort = (tx) => {
+    out({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'text', text: '' } } });
+    for (const chunk of tx.match(/[\s\S]{1,40}/g)) out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: chunk } } });
+    out({ type: 'result', subtype: 'success', is_error: false, result: tx, session_id: sid });
+  };
+  const kaputt = 'Hier ist deine Datei.\n\n```erstellen\n{"datei":"abgabe/Erster.pdf","text":}\n```';
+  if (input.includes('Die Datei wurde nicht erstellt')) {
+    let art = 'ja';
+    try { art = fs.readFileSync(dateiMarker, 'utf8'); } catch { /* ja */ }
+    textAntwort(art === 'nie' ? kaputt : 'Erstellt nach dem zweiten Versuch.\n\n```erstellen datei="abgabe/Zweiter_Versuch.docx"\n# Zeitplan\n\nText.\n```');
+    return;
+  }
+  if (msg.includes('ROHPDF')) {
+    textAntwort('Erstellt.\n\n```erstellen datei="Bericht.pdf"\n# Bericht\n\nEr sagte „hallo“ und ging.\n```');
+    return;
+  }
+  if (msg.includes('KAPUTTJSON') || msg.includes('NIEKLAPPT')) {
+    fs.writeFileSync(dateiMarker, msg.includes('NIEKLAPPT') ? 'nie' : 'ja');
+    textAntwort(kaputt);
+    return;
+  }
+  if (msg.includes('KANNNICHT')) {
+    fs.writeFileSync(dateiMarker, 'ja');
+    textAntwort('Ich kann leider keine Dateien erstellen. Kopiere den Text einfach in Word.');
+    return;
+  }
   // Schreib-Skills: wie die echte CLI über das Skill-Werkzeug laden (außer bei OHNESKILL).
   const skills = () => {
     for (const [i, name] of ['human-voice', 'ai-tell-audit'].entries()) {

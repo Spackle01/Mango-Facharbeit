@@ -173,7 +173,7 @@ class Werkzeuge {
     const { rel, abs } = aufloesen(this.cwd, p);
     if (ORIGINALE.test(rel)) throw new Error('Originale (00_vorgaben, uebernommen, anhaenge) bleiben unverändert. Arbeite in abgabe/ oder 01_ bis 08_.');
     if (/^\.(facharbeit|agents|claude)(\/|$)/.test(rel) || rel === 'FACHARBEIT.md') throw new Error('Interne Dateien sind gesperrt');
-    if (NICHT_SCHREIBEN.test(rel)) throw new Error('Word-, PDF-, PowerPoint- und Excel-Dateien schreibst du nicht selbst: Nutze die Blöcke `word` (bestehende Word-Datei) oder `erstellen` (neue Datei) am Ende der Antwort.');
+    if (NICHT_SCHREIBEN.test(rel)) throw new Error('Word-, PDF-, PowerPoint- und Excel-Dateien schreibst du nicht selbst: Das tut Mango für dich: Hänge am Ende deiner Antwort einen Block an, bei einer neuen Datei so: ```erstellen datei="abgabe/Name.pdf" ⏎ Inhalt als Markdown ⏎ ``` (Endung .docx, .pdf, .pptx oder .xlsx). Eine bestehende Word-Datei änderst du mit dem Block `word`.');
     return { rel, abs };
   }
 

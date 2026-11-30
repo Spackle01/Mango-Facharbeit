@@ -549,6 +549,56 @@ test('Kompletter Ablauf', async (t) => {
     assert.ok(!/<scan>/.test(lese()[vorher].input), 'kein Hinweis bei eingeschaltetem Scan');
   });
 
+  await t.test('Dateien aus dem Chat: einfaches Format, zweiter Versuch bei kaputtem Block oder Verweigerung, sichtbarer Fehler', async () => {
+    const lese = () => fs.readFileSync(LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ordner = path.join(WS, 'abgabe');
+    // 1. Einfaches Format (Datei in der Kopfzeile, Markdown im Block), nur Dateiname: kommt nach abgabe/
+    let chat = await call('POST', '/api/chats');
+    let vorher = lese().length;
+    let m = (await send(chat.id, 'Gib mir das bitte als PDF ROHPDF')).done.message;
+    assert.strictEqual(m.text, 'Erstellt.');
+    assert.deepStrictEqual(m.word.map((r) => [r.datei, r.aktion, r.ok]), [['abgabe/Bericht.pdf', 'neu', 1]]);
+    assert.strictEqual(fs.readFileSync(path.join(ordner, 'Bericht.pdf')).subarray(0, 5).toString(), '%PDF-');
+    assert.strictEqual(m.dateiHinweis, undefined);
+    assert.strictEqual(lese().length - vorher, 1, 'ein Durchlauf');
+    assert.match(lese()[vorher].input, /<datei-erstellen>Die Person will eine Datei[\s\S]*```erstellen datei="abgabe\/Bericht\.pdf"[\s\S]*Schreib nie, dass du keine Dateien erstellen kannst/, 'Hinweis steht direkt bei der Nachricht');
+    // Ohne Dateiwunsch kein Hinweis
+    assert.ok(!/<datei-erstellen>/.test((await (async () => { const c = await call('POST', '/api/chats'); const v = lese().length; await send(c.id, 'Hallo, wie geht es dir?'); return lese()[v]; })()).input));
+    // 2. Kaputter Block: zweiter Versuch mit dem Grund, die Antwort des zweiten Versuchs ersetzt die erste
+    chat = await call('POST', '/api/chats');
+    vorher = lese().length;
+    m = (await send(chat.id, 'Erstelle mir bitte ein Word-Dokument KAPUTTJSON mit dem Zeitplan')).done.message;
+    let calls = lese().slice(vorher);
+    assert.strictEqual(calls.length, 2, 'ein zweiter Versuch');
+    assert.ok(calls[1].args.includes('--resume'), 'in derselben Sitzung');
+    assert.match(calls[1].input, /^Die Datei wurde nicht erstellt\. Grund: Der Block war nicht lesbar\./);
+    assert.match(calls[1].input, /```erstellen datei="abgabe\/Bericht\.pdf"/);
+    assert.strictEqual(m.text, 'Erstellt nach dem zweiten Versuch.');
+    assert.deepStrictEqual(m.word.map((r) => [r.datei, r.ok]), [['abgabe/Zweiter_Versuch.docx', 1]]);
+    assert.ok(fs.existsSync(path.join(ordner, 'Zweiter_Versuch.docx')));
+    assert.ok(m.activity.some((a) => a.label === 'Datei wird noch einmal erstellt'));
+    assert.strictEqual(m.dateiHinweis, undefined);
+    // 3. Die KI behauptet, es nicht zu können: zweiter Versuch ohne Grund, dann entsteht die Datei (vorhandener Name: _v2)
+    chat = await call('POST', '/api/chats');
+    vorher = lese().length;
+    m = (await send(chat.id, 'Erstelle mir bitte ein Word-Dokument KANNNICHT mit dem Zeitplan')).done.message;
+    calls = lese().slice(vorher);
+    assert.strictEqual(calls.length, 2);
+    assert.match(calls[1].input, /^Die Datei wurde nicht erstellt\. Mango kann Word-, PDF-, PowerPoint- und Excel-Dateien erstellen/);
+    assert.ok(!/Kopiere den Text/.test(m.text), 'die Verweigerung steht nicht mehr da');
+    assert.strictEqual(m.word[0].datei, 'abgabe/Zweiter_Versuch_v2.docx', 'bestehender Name: neue Fassung statt Fehler');
+    assert.strictEqual(m.word[0].ok, 1);
+    // 4. Auch der zweite Versuch scheitert: Meldung unter der Antwort, höchstens ein zweiter Versuch
+    chat = await call('POST', '/api/chats');
+    vorher = lese().length;
+    m = (await send(chat.id, 'Erstelle mir bitte eine PDF NIEKLAPPT mit dem Zeitplan')).done.message;
+    calls = lese().slice(vorher);
+    assert.strictEqual(calls.length, 2, 'kein dritter Versuch');
+    assert.match(m.dateiHinweis, /^Die Datei konnte nicht erstellt werden: Der Block war nicht lesbar\./);
+    assert.match(m.dateiHinweis, /Schreib „versuch es noch einmal“/);
+    assert.ok(!(m.word || []).some((r) => r.ok));
+  });
+
   await t.test('Dateien erstellen: PowerPoint und PDF, Vorschau und Öffnen', async () => {
     const chat = await call('POST', '/api/chats');
     const m = (await send(chat.id, 'ERSTELLE eine Präsentation und ein PDF')).done.message;

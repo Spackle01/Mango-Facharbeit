@@ -5,6 +5,7 @@ const { formatDateDE, parseLocalDate, daysUntil, sha1, truncate, humanSize } = r
 const { STATUS_INFO, PHASEN, AUFGABEN_BY_ID, STATUS } = require('./aufgaben');
 const { kindLabel } = require('./extract');
 const schreibskills = require('./schreibskills');
+const erstellen = require('./erstellen');
 
 const MARKER = 'mango-facharbeit:verwaltet';
 
@@ -218,7 +219,8 @@ function historyTranscript(messages, maxChars = 24000) {
 
 // anbieter mit Scan-Werkzeug (DeepSeek, OpenCode Go) erinnert zusätzlich an das Scan-Werkzeug (die anderen Anbieter haben kein Terminal, Mango scannt selbst).
 // scanAn: false, wenn die Person den KI-Scan (Prüfung mit ai-tell-audit) ausgeschaltet hat: Dann entfällt die Prüfung in dieser Antwort.
-function buildPrompt({ context, contextUnchanged, attachments = [], history, text, schreibaufgabe = false, skillsImKontext = false, anbieter = '', scanAn = true }) {
+// dateiWunsch: Die Person will eine Datei (Word, PDF, PowerPoint, Excel): Dann steht direkt bei der Nachricht, wie die KI sie erstellt.
+function buildPrompt({ context, contextUnchanged, attachments = [], history, text, schreibaufgabe = false, skillsImKontext = false, anbieter = '', scanAn = true, dateiWunsch = false }) {
   const parts = [];
   parts.push(contextUnchanged ? '<projektkontext>unverändert seit der letzten Nachricht</projektkontext>' : context);
   if (history) {
@@ -233,6 +235,7 @@ function buildPrompt({ context, contextUnchanged, attachments = [], history, tex
   } else if (schreibaufgabe) {
     parts.push('<schreibregeln>Ablauf bei jedem Text (Datei, Folien, PDF, E-Mail, Notiz, auch ein Entwurf im Chat), alle Skills mit dem Skill-Werkzeug laden: 1. `human-voice` (neuer Text) oder `humanize-rewrite` (vorhandener Text): schreiben bzw. umbauen, in der Stimme der Person, kurz und einfach, nichts erfinden. ' + (scanAn ? '2. `ai-tell-audit`: den fertigen Text prüfen und Befunde beheben. 3. Erst dann eintragen (Block) oder ausgeben.' : '2. Erst dann eintragen (Block) oder ausgeben. Der KI-Scan ist ausgeschaltet: keine Prüfung mit `ai-tell-audit`.') + '</schreibregeln>');
   }
+  if (dateiWunsch) parts.push(erstellen.hinweisText());
   // Ausgeschalteter KI-Scan: gilt für diese Nachricht und geht den Regeln vor, die die Prüfung sonst verlangen.
   if (!scanAn) {
     parts.push(`<scan>Die Person hat den KI-Scan ausgeschaltet. Das geht den Regeln vor: Prüfe Texte in dieser Antwort nicht mit \`ai-tell-audit\`${schreibskills.hatScanWerkzeug(anbieter) ? ' und rufe `ai_tell_scan` nicht auf' : ''} (Mango scannt auch nicht). Schreiben und Umschreiben nach \`human-voice\` bzw. \`humanize-rewrite\` gilt weiter.</scan>`);
